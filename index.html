@@ -189,6 +189,10 @@ body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background
 #anaSection .mf-chip:hover { border-color: #4361ee; }
 #anaSection .mf-chip.active { background: #4361ee; border-color: #4361ee; color: #fff; }
 #anaSection .mf-warn { color: #ef4444; font-size: 12px; font-weight: 600; margin-top: 10px; }
+#anaSection .mf-cash { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 13px; }
+#anaSection .mf-cash label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+#anaSection .mf-cash input { width: 16px; height: 16px; accent-color: #4361ee; cursor: pointer; }
+#anaSection .mf-cash-hint { color: #64748b; font-size: 12px; }
 @media (max-width: 900px) {
   #anaSection .grid-2, #anaSection .grid-3 { grid-template-columns: 1fr; }
   #anaSection .header { padding: 20px; }
@@ -324,6 +328,7 @@ body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background
   <div id="anaReport">
     <div class="month-filter" id="anaMonthFilter" style="display:none;"></div>
     <div class="kpi-row" id="anaKpiRow"></div>
+    <div class="info-box" id="anaCashInfoBox" style="display:none;"></div>
     <div class="info-box" id="anaSessionInfoBox" style="display:none;"></div>
     <div class="section"><div class="section-title">Týdenní trend tržeb</div><div class="card full"><canvas id="anaWeeklyChart" height="70"></canvas></div></div>
     <div class="section">
@@ -759,6 +764,23 @@ function updateLandingStatus() {
 
   // ===== MONTH / YEAR FILTER =====
   var FULL_RAW = null, FULL_FILE = '', MONTH_DATE_COL = -1;
+
+  // Hotovost (mince, zetony, vernostni klice): Nayax ji hlasi az od konce 11/2026,
+  // proto je ve vychozim stavu vypnuta a zapina se prepinacem ve filtru.
+  var INCLUDE_CASH = false;
+  function isCashMethod(v) { return String(v || '').trim().toLowerCase() === 'cash'; }
+  // Datum prvni hotovostni transakce v celem datasetu (null = zadna hotovost).
+  function findCashStart(raw) {
+    var headers = raw[1] || [], col = -1, first = null;
+    headers.forEach(function(h, i) { if (h && h.toString().trim() === 'Payment Method (Source)') col = i; });
+    if (col === -1 || MONTH_DATE_COL === -1) return null;
+    for (var i = 2; i < raw.length; i++) {
+      if (!raw[i] || !isCashMethod(raw[i][col])) continue;
+      var t = parseDate(raw[i][MONTH_DATE_COL]);
+      if (t && (!first || t < first)) first = t;
+    }
+    return first;
+  }
   var MONTH_ABBR = ['Led','Úno','Bře','Dub','Kvě','Čvn','Čvc','Srp','Zář','Říj','Lis','Pro'];
 
   function loadData(raw, filename) {
@@ -796,9 +818,22 @@ function updateLandingStatus() {
       html += '</div></div>';
     });
     html += '</div><div class="mf-warn" style="display:none">Vyberte alespoň jeden měsíc.</div>';
+    var cashStart = findCashStart(FULL_RAW);
+    if (cashStart) {
+      html += '<div class="mf-cash"><label><input type="checkbox" class="mf-cash-input"' + (INCLUDE_CASH ? ' checked' : '') + '> Zahrnout hotovost</label>'
+        + '<span class="mf-cash-hint">mince, žetony (20 Kč) a věrnostní klíče (10 Kč / impuls) — data od ' + fmtDate(cashStart) + '</span></div>';
+    }
     el.innerHTML = html;
     el.style.display = 'block';
-    if (!el.dataset.wired) { el.addEventListener('click', onMonthFilterClick); el.dataset.wired = '1'; }
+    if (!el.dataset.wired) {
+      el.addEventListener('click', onMonthFilterClick);
+      el.addEventListener('change', function(e) {
+        if (!e.target.classList.contains('mf-cash-input')) return;
+        INCLUDE_CASH = e.target.checked;
+        applyMonthFilter();
+      });
+      el.dataset.wired = '1';
+    }
     updateYearToggles();
   }
 
@@ -879,6 +914,9 @@ function updateLandingStatus() {
       data.push({ machine: r[hIdx['Machine Name']] || '', auth: Number(r[hIdx['Authorization Value']]) || 0, settl: Number(r[hIdx['Settlment Value']]) || 0, card: r[hIdx['Card Number']] || '', method: (r[hIdx['Payment Method (Source)']] || '').toString().trim(), status: r[hIdx['Transaction Status ID']], product: r[hIdx['Product Code in Map']], time: time });
     }
 
+    // Hotovost drzime mimo data/ok, aby neredila statistiky karet (neuspesne txn, multi-tap).
+    var cashOk = data.filter(function(r) { return isCashMethod(r.method) && r.status === 12; });
+    data = data.filter(function(r) { return !isCashMethod(r.method); });
     var ok = data.filter(function(r) { return r.status === 12; });
 
     // Sessions
@@ -898,6 +936,23 @@ function updateLandingStatus() {
       }
     });
 
+    var cardSessions = sessions.slice();
+
+    // Hotovost nema cislo karty -> session = stejny box + max. 15 min mezi platbami.
+    if (INCLUDE_CASH) {
+      var lastCash = {};
+      cashOk.sort(function(a,b) { return a.time - b.time; }).forEach(function(r) {
+        var c = lastCash[r.machine];
+        if (c && (r.time - c.last) / 60000 <= 15) { c.s.total += r.settl; c.s.taps++; c.last = r.time; return; }
+        var ns = { time: r.time, machine: r.machine, total: r.settl, taps: 1, card: null, cash: true };
+        sessions.push(ns);
+        lastCash[r.machine] = { s: ns, last: r.time };
+      });
+    }
+    var cashSessions = sessions.filter(function(s) { return s.cash; });
+    var cashRevenue = cashSessions.reduce(function(a,s) { return a + s.total; }, 0);
+    document.getElementById('anaCashInfoBox').style.display = 'none';
+
     if (sessions.length === 0) {
       document.getElementById('anaWelcome').style.display = 'none';
       document.getElementById('anaReport').style.display = 'block';
@@ -915,33 +970,46 @@ function updateLandingStatus() {
     var failed = data.filter(function(r) { return r.status !== 12; });
     var totalRevenue = sessions.reduce(function(a,s) { return a + s.total; }, 0);
     var avgPerSession = Math.round(totalRevenue / sessions.length);
-    var uniqueCards = new Set(sessions.map(function(s) { return s.card; })).size;
+    var uniqueCards = new Set(cardSessions.map(function(s) { return s.card; })).size;
     var activeDays = new Set(sessions.map(function(s) { return dateKey(s.time); })).size;
     var avgPerDay = Math.round(totalRevenue / activeDays);
-    var multiTapSessions = sessions.filter(function(s) { return s.taps > 1; });
-    var singleTapSessions = sessions.filter(function(s) { return s.taps === 1; });
+    var multiTapSessions = cardSessions.filter(function(s) { return s.taps > 1; });
+    var singleTapSessions = cardSessions.filter(function(s) { return s.taps === 1; });
 
     // UI
     document.getElementById('anaWelcome').style.display = 'none';
     document.getElementById('anaReport').style.display = 'block';
     document.getElementById('anaPrintBtn').style.display = '';
     document.getElementById('anaHeaderUpload').classList.add('loaded');
-    document.getElementById('anaDateRange').innerHTML = fmtDate(minDate) + ' \u2014 ' + fmtDate(maxDate) + ' (' + totalDays + ' dní) &nbsp;|&nbsp; ' + filename;
+    document.getElementById('anaDateRange').innerHTML = fmtDate(minDate) + ' \u2014 ' + fmtDate(maxDate) + ' (' + totalDays + ' dní) &nbsp;|&nbsp; ' + filename + (INCLUDE_CASH ? ' &nbsp;|&nbsp; včetně hotovosti' : '');
 
     // KPIs
     var kpiRow = document.getElementById('anaKpiRow');
     kpiRow.innerHTML = [
-      kpi('Tržby celkem', fmtCZK(totalRevenue), activeDays + ' aktivních dní', ''),
+      kpi('Tržby celkem', fmtCZK(totalRevenue), activeDays + ' aktivních dní' + (INCLUDE_CASH ? ', z toho hotovost ' + fmtCZK(cashRevenue) : ''), ''),
       kpi('Sessions (mytí)', sessions.length.toLocaleString('cs-CZ'), (sessions.length / activeDays).toFixed(1) + ' / den', 'green'),
       kpi('Průměr / session', fmtCZK(avgPerSession), 'median: ' + fmtCZK(median(sessions.map(function(s){return s.total;}))), 'purple'),
       kpi('Denní průměr', fmtCZK(avgPerDay), 'max: ' + fmtCZK(Math.max.apply(null, Object.values(groupByDate(sessions)).map(function(a){return a.reduce(function(s,x){return s+x.total;},0);}))), 'orange'),
-      kpi('Unikátních karet', uniqueCards.toLocaleString('cs-CZ'), 'opakovaných: ' + sessions.filter(function(s) { return byCard[s.card].length > 1; }).length + ' sessions', ''),
+      kpi('Unikátních karet', uniqueCards.toLocaleString('cs-CZ'), 'opakovaných: ' + cardSessions.filter(function(s) { return byCard[s.card].length > 1; }).length + ' sessions', ''),
       kpi('Neúspěšných txn', failed.length.toString(), Math.round(failed.length/data.length*100) + ' % z celku', 'orange'),
     ].join('');
 
     // Session info box
+    // Vysvetlivka k hotovosti
+    if (INCLUDE_CASH) {
+      var cashFrom = findCashStart(FULL_RAW);
+      var changerCard = ok.filter(function(r) { return r.machine.indexOf('Měnička') === 0 && cashFrom && r.time >= cashFrom; }).reduce(function(a,r) { return a + r.settl; }, 0);
+      var cashBox = document.getElementById('anaCashInfoBox');
+      cashBox.style.display = 'block';
+      cashBox.innerHTML = '<div class="info-title">💵 Report zahrnuje hotovost</div>'
+        + '<p>Ve vybraném období: <strong>' + fmtCZK(cashRevenue) + '</strong>, počet sessions: <strong>' + cashSessions.length + '</strong>. Patří sem mince, žetony (20 Kč) a věrnostní klíče (10 Kč za impuls, tj. každých 45 s, při happy hour 60 s). Nayax je v exportu nerozlišuje.</p>'
+        + (cashFrom ? '<p style="margin-top:8px;">Hotovost se eviduje až <strong>od ' + fmtDate(cashFrom) + '</strong>. Srovnání se staršími obdobími (trendy, změna měsíc/měsíc, počasí) proto neukazuje skutečný růst.</p>' : '')
+        + (changerCard > 0 ? '<p style="margin-top:8px;"><strong>Možné dvojí započtení:</strong> na Měničce bylo ve vybraném období od zavedení hotovosti zaplaceno kartou ' + fmtCZK(changerCard) + '. Žetony koupené kartou se po použití v boxu počítají znovu jako hotovost.</p>' : '')
+        + '<p style="margin-top:8px;">Hotovost nemá číslo karty, session je proto <strong>stejný box + max. 15 minut mezi platbami</strong>. Happy hour, multi-tap, unikátní karty a neúspěšné transakce se počítají vždy jen z karet.</p>';
+    }
+
     var mtSessions = multiTapSessions.length;
-    var mtTotal = sessions.length;
+    var mtTotal = cardSessions.length;
     var mtPctInfo = Math.round(mtSessions / mtTotal * 100);
     var infoBox = document.getElementById('anaSessionInfoBox');
     infoBox.style.display = 'block';
@@ -1093,7 +1161,7 @@ function updateLandingStatus() {
     // Happy hour spuštěn 24.4.2026: Po–Pá 6:00–10:00 → za jeden impuls 60 s mytí místo 45 s.
     // Týká se jen mycích BOXů a všedních dnů. Před/po se porovnává na stejně dlouhém období.
     var HH_START = new Date(2026, 3, 24); // 24.4.2026
-    var hhBox = sessions.filter(function(s) { var d = s.time.getDay(); return s.machine.indexOf('BOX') === 0 && d >= 1 && d <= 5; });
+    var hhBox = cardSessions.filter(function(s) { var d = s.time.getDay(); return s.machine.indexOf('BOX') === 0 && d >= 1 && d <= 5; });
 
     // (1) Měsíční podíl ranních tržeb 6–10 na celodenních 6–22 (po 22 i před 6 je provoz ~0)
     var hhMonth = {};
@@ -1112,7 +1180,7 @@ function updateLandingStatus() {
     }));
 
     // (2) Symetrické okno před/po (stejně dlouhé), normalizováno na aktivní všední den
-    var hhMaxT = Math.max.apply(null, sessions.map(function(s) { return s.time.getTime(); }));
+    var hhMaxT = Math.max.apply(null, cardSessions.map(function(s) { return s.time.getTime(); }));
     var hhAfterSpan = Math.max(1, Math.ceil((hhMaxT - HH_START.getTime()) / 86400000) + 1);
     var hhBeforeStart = new Date(HH_START.getTime() - hhAfterSpan * 86400000);
     var hhBefore = hhBox.filter(function(s) { return s.time >= hhBeforeStart && s.time < HH_START; });
@@ -1251,7 +1319,13 @@ function updateLandingStatus() {
 '2026-10-25':{tmax:10,prec:11.3},'2026-10-26':{tmax:11.8,prec:0.6},'2026-10-27':{tmax:13.3,prec:0},'2026-10-28':{tmax:11.2,prec:1.6},
 '2026-10-29':{tmax:12.7,prec:0.7},'2026-10-30':{tmax:11.5,prec:0},'2026-10-31':{tmax:11.4,prec:0.2},'2026-11-01':{tmax:10.4,prec:0.1},
 '2026-11-02':{tmax:8.8,prec:0},'2026-11-03':{tmax:7.7,prec:0},'2026-11-04':{tmax:9.6,prec:0},'2026-11-05':{tmax:9.1,prec:0},
-'2026-11-06':{tmax:6.8,prec:0},'2026-11-07':{tmax:8.4,prec:0},'2026-11-08':{tmax:5.5,prec:0}
+'2026-11-06':{tmax:6.8,prec:0},'2026-11-07':{tmax:8.4,prec:0},'2026-11-08':{tmax:5.5,prec:0},'2026-11-09':{tmax:4.8,prec:0},
+'2026-11-10':{tmax:5.8,prec:5.8},'2026-11-11':{tmax:4.7,prec:4.9},'2026-11-12':{tmax:12,prec:2.4},'2026-11-13':{tmax:7.5,prec:0},
+'2026-11-14':{tmax:7.8,prec:0},'2026-11-15':{tmax:6.4,prec:0},'2026-11-16':{tmax:11.5,prec:0.7},'2026-11-17':{tmax:10.5,prec:14},
+'2026-11-18':{tmax:12.5,prec:2.9},'2026-11-19':{tmax:11.1,prec:3.9},'2026-11-20':{tmax:9.6,prec:10.5},'2026-11-21':{tmax:6.8,prec:0.7},
+'2026-11-22':{tmax:5.1,prec:0.2},'2026-11-23':{tmax:2.6,prec:0.3},'2026-11-24':{tmax:2.1,prec:0},'2026-11-25':{tmax:2.3,prec:0},
+'2026-11-26':{tmax:1.8,prec:1.2},'2026-11-27':{tmax:0.6,prec:1.2},'2026-11-28':{tmax:1.2,prec:0},'2026-11-29':{tmax:0.7,prec:0},
+'2026-11-30':{tmax:1.6,prec:0},'2026-12-01':{tmax:-0.6,prec:0}
     };
 
     function precLastN(dateStr, n) {
@@ -1277,8 +1351,8 @@ function updateLandingStatus() {
     var stAvg = singleTapSessions.length ? Math.round(singleTapSessions.reduce(function(s,x){return s+x.total;},0) / singleTapSessions.length) : 0;
     var mtPct = Math.round(multiTapSessions.reduce(function(s,x){return s+x.taps;},0) / ok.length * 100);
     var mtHtml = '<h3>Multi-tap analýza</h3><p style="font-size:13px;color:#64748b;margin-bottom:14px;">Detailní pohled na multi-tap chování zákazníků.</p><table class="data"><tbody>';
-    mtHtml += '<tr><td>Celkem sessions</td><td class="text-right bold">' + sessions.length + '</td></tr>';
-    mtHtml += '<tr><td>Multi-tap sessions (2+ přiložení)</td><td class="text-right bold">' + multiTapSessions.length + ' (' + Math.round(multiTapSessions.length/sessions.length*100) + ' %)</td></tr>';
+    mtHtml += '<tr><td>Celkem sessions (karty)</td><td class="text-right bold">' + cardSessions.length + '</td></tr>';
+    mtHtml += '<tr><td>Multi-tap sessions (2+ přiložení)</td><td class="text-right bold">' + multiTapSessions.length + ' (' + Math.round(multiTapSessions.length/cardSessions.length*100) + ' %)</td></tr>';
     mtHtml += '<tr><td>Single-tap sessions</td><td class="text-right">' + singleTapSessions.length + '</td></tr>';
     mtHtml += '<tr><td>Multi-tap: průměr / session</td><td class="text-right bold">' + fmtCZK(mtAvg) + '</td></tr>';
     mtHtml += '<tr><td>Single-tap: průměr / session</td><td class="text-right">' + fmtCZK(stAvg) + '</td></tr>';
